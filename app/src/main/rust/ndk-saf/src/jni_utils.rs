@@ -192,7 +192,15 @@ fn setup_class_loader(env: &mut JNIEnv) -> Result<(GlobalRef, JMethodID), jni::e
     Ok((class_loader, load_class_method))
 }
 
-/// Improved getEnv function that uses stored JavaVM from JNI_OnLoad.
+/// Obtain an `AttachGuard` for the current thread using the `JavaVM` stored
+/// during `JNI_OnLoad`.
+///
+/// Worker threads are attached permanently via
+/// `attach_current_thread_permanently` the first time they are seen so `jni`
+/// registers a thread-exit destructor to detach them cleanly on exit.
+/// Subsequent calls find the thread already attached, so `attach_current_thread`
+/// returns a nested `AttachGuard` that does not detach on drop, avoiding
+/// per-call `AttachCurrentThread` / `DetachCurrentThread` (`Thread-<N>`) churn.
 pub fn get_env() -> Result<AttachGuard<'static>, jni::errors::Error> {
     let jvm_lock = JVM
         .read()
@@ -201,6 +209,18 @@ pub fn get_env() -> Result<AttachGuard<'static>, jni::errors::Error> {
     let java_vm = jvm_lock.as_ref().ok_or(jni::errors::Error::NullPtr(
         "JavaVM not initialized via JNI_OnLoad - ensure initialize_class_loader was called",
     ))?;
+
+    if matches!(
+        java_vm.get_env(),
+        Err(jni::errors::Error::JniCall(
+            jni::errors::JniError::ThreadDetached
+        ))
+    ) {
+        if let Err(e) = java_vm.attach_current_thread_permanently() {
+            error!("Failed to attach current thread permanently: {:?}", e);
+            return Err(e);
+        }
+    }
 
     match java_vm.attach_current_thread() {
         Ok(guard) => Ok(guard),
